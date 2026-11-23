@@ -216,10 +216,9 @@ function mapEvent(name, input, previousState) {
       return { state: 'done', msg: 'turn complete' };
 
     case 'StopFailure':
-      // Herdr's app only renders working/blocked/done/idle; an OSC 'error'
-      // becomes an invisible dim dot. A failed turn needs the person, so
-      // surface it as blocked instead.
-      return { state: 'blocked', msg: 'turn failed' };
+      // The app treats `error` as needing a person, the same alert as blocked.
+      // The TUI has no error word, so cliReport sends `blocked` there.
+      return { state: 'error', msg: 'turn failed' };
 
     case 'SessionEnd':
       // /clear should also drop the TUI resume command; the next SessionStart
@@ -440,9 +439,11 @@ function cliReport(record, seq, sessionId) {
   if (record.state === 'clear') {
     args = ['pane', 'release-agent', pane, '--source', SOURCE, '--agent', AGENT, '--seq', String(seq)];
   } else {
-    // The TUI accepts idle/working/blocked. 'done' is inferred from a
-    // working -> idle transition.
-    const state = record.state === 'done' ? 'idle' : record.state;
+    // The TUI accepts idle/working/blocked/unknown. 'done' is inferred from a
+    // working -> idle transition, and the TUI has no 'error' word.
+    let state = record.state;
+    if (state === 'done') state = 'idle';
+    else if (state === 'error') state = 'blocked';
     args = ['pane', 'report-agent', pane, '--source', SOURCE, '--agent', AGENT, '--state', state, '--seq', String(seq)];
     if (record.msg) args.push('--message', record.msg);
     // Native resume: after a Herdr server restart the pane reopens in the

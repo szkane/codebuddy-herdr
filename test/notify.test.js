@@ -79,7 +79,7 @@ test('maps CodeBuddy lifecycle events to Herdr states', () => {
     [{ hook_event_name: 'ElicitationResult', session_id: 's1' }, 'working', 'input received'],
     [{ hook_event_name: 'SubagentStart', session_id: 's1' }, 'working', 'subagent running'],
     [{ hook_event_name: 'Stop', session_id: 's1' }, 'done', 'turn complete'],
-    [{ hook_event_name: 'StopFailure', session_id: 's1' }, 'blocked', 'turn failed'],
+    [{ hook_event_name: 'StopFailure', session_id: 's1' }, 'error', 'turn failed'],
     [{ hook_event_name: 'SessionEnd', session_id: 's1', reason: 'other' }, 'clear', null],
     [{ hook_event_name: 'SessionEnd', session_id: 's1', reason: 'clear' }, 'clear', null]
   ];
@@ -145,6 +145,34 @@ test('recovers from blocked and preserves done', () => {
   for (let i = 1; i < seqs.length; i += 1) {
     assert.ok(seqs[i] > seqs[i - 1], 'seq must be strictly increasing');
   }
+});
+
+test('reports a failed turn as error to the app and blocked to the TUI', { skip: process.platform === 'win32' }, () => {
+  const app = sandbox();
+  run({ hook_event_name: 'StopFailure', session_id: 'failed' }, app);
+  const got = report(app.tty);
+  assert.equal(got.state, 'error');
+  assert.equal(got.msg, 'turn failed');
+
+  const tui = sandbox();
+  const mock = mockHerdr(tui);
+  run({ hook_event_name: 'StopFailure', session_id: 'failed' }, tui, mock.env);
+
+  const call = fs.readFileSync(mock.log, 'utf8').trim();
+  assert.match(call, /^pane report-agent w1:p1 /);
+  assert.match(call, /--state blocked/);
+  assert.match(call, /--message turn failed/);
+  assert.doesNotMatch(call, /--state error/);
+});
+
+test('keeps a failed turn until it is replaced', () => {
+  const box = sandbox();
+  run({ hook_event_name: 'StopFailure', session_id: 'failed-keep' }, box);
+  run({ hook_event_name: 'Notification', session_id: 'failed-keep', notification_type: 'idle_prompt' }, box);
+
+  const lines = logLines(box);
+  assert.equal(lines[0].record.state, 'error');
+  assert.equal(lines[1].skipped, true, 'idle_prompt must not overwrite error');
 });
 
 test('ignores a late startup SessionStart', () => {
