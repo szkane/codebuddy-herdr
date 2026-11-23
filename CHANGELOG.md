@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here.
 
+## [0.2.2] - 2026-11-23
+
+### Changed
+
+- A failed turn (`StopFailure`) now reports OSC `error` to the Herdr app, which treats it as needing attention. The TUI still receives `blocked`, because `pane report-agent` has no error word.
+- `error` now survives a late `idle_prompt`, like `done`.
+
+### Docs
+
+- Documented the project goals: weekly Herdr upstream sync, CodeBuddy CLI tracking, and parity with the Claude Code experience.
+- Refreshed verified versions: CodeBuddy 2.185.0, herdr-core 0.1.22, herdr-app 0.1.16 and herdr 0.9.5; TUI native resume needs herdr 0.9.2 or newer.
+- Recorded the latest upstream parity check and the still-missing built-in CodeBuddy entry.
+
 ## [0.2.1] - 2026-11-12
 
 ### Security
