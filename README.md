@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Make [CodeBuddy Code](https://www.codebuddy.ai/) a first-class agent in [Herdr](https://herdr.dev/): live `working`, `blocked` and `done` states in the sidebar, plus notifications when a turn finishes or needs you.
+Make [CodeBuddy Code](https://www.codebuddy.ai/) a first-class agent in [Herdr](https://herdr.dev/): live `working`, `blocked`, `done` and `error` states in the sidebar, plus notifications when a turn finishes or needs you.
 
 [中文文档](README.zh-CN.md)
 
@@ -19,9 +19,15 @@ CodeBuddy Code does not report its state to Herdr. This plugin wires CodeBuddy's
 
 The OSC path matters for remote work: terminal escape sequences travel with the pty byte stream, so CodeBuddy can run on a remote Linux machine while the Herdr app runs on your Mac. Nothing has to be installed on the Mac.
 
+## Project goals
+
+- **Stay in step with Herdr.** Review `herdr-core`, `herdr-app` and `herdr` releases every week, then update the transports, state mapping and docs so the plugin keeps working without local patches.
+- **Follow the CodeBuddy CLI.** Re-run the suite against each new CodeBuddy release and adapt the hook mapping when events or semantics change.
+- **Match Claude Code's experience in Herdr.** Cover what Claude Code gets natively: live state, permission and question blocks, notifications, waits, native resume where the transport allows it, and a "+" menu entry. Gaps that need upstream work stay listed in [Upstream parity](#upstream-parity) instead of being faked.
+
 ## Features
 
-- Reports `working` while a turn runs, `blocked` while CodeBuddy waits for permission or an answer, and `blocked` when a turn fails.
+- Reports `working` while a turn runs, `blocked` while CodeBuddy waits for permission or an answer, and `error` when a turn fails; the TUI has no error word and shows that as `blocked`.
 - Works with the Herdr app over SSH, and with remote machines managed by `herdr machine add`.
 - Uses the Herdr TUI socket API when running inside the TUI, including native session resume.
 - No daemon, no runtime dependencies, no network calls.
@@ -30,9 +36,9 @@ The OSC path matters for remote work: terminal escape sequences travel with the 
 
 ## Requirements
 
-- CodeBuddy Code with the hook events listed below. Tested with 2.183.0.
+- CodeBuddy Code with the hook events listed below. Tested with 2.185.0.
 - Node.js 18 or newer on the `PATH` used by hooks. CodeBuddy itself runs on Node; `scripts/notify.sh` also checks common install locations.
-- Herdr app or Herdr TUI. The app path requires OSC 7501 support.
+- Herdr app (verified with 0.1.16) or Herdr TUI (verified with 0.9.5). The app path requires OSC 7501; TUI native resume needs Herdr 0.9.2 or newer.
 
 ## Install
 
@@ -179,12 +185,12 @@ The template uses `ready: report`, so the task is sent only after this plugin re
 | `Notification` (`permission_prompt`) | `blocked/permission` | The reliable "waiting for a person" signal |
 | `PostToolUse` / `PostToolUseFailure` | `working` | Only when the previous state was `blocked` |
 | `PermissionDenied` | `working` | The turn continues after an automatic denial |
-| `Notification` (`idle_prompt`) | `idle` | Only when the previous state was `working`; never overwrites `done` |
+| `Notification` (`idle_prompt`) | `idle` | Only when the previous state was `working`; never overwrites `done` or `error` |
 | `Elicitation` | `blocked/question` | MCP is waiting for user input |
 | `ElicitationResult` | `working` | Input received |
 | `SubagentStart` | `working` | A subagent is running |
 | `Stop` | `done` | The turn completed |
-| `StopFailure` | `blocked` | A failed turn needs you; the app has no `error` visual |
+| `StopFailure` | `error` (app) / `blocked` (TUI) | A failed turn needs you; the TUI has no error state |
 | `SessionEnd` | `clear` | Includes `/clear`; clears the TUI resume command |
 
 ## Design notes
@@ -192,7 +198,7 @@ The template uses `ready: report`, so the task is sent only after this plugin re
 - **Root record, no `id`.** Herdr treats the root OSC record as the pane's agent. A child `id` creates a separate record that the app and `hc get` do not surface.
 - **Write to `/dev/tty`, not stdout.** CodeBuddy captures hook stdout, so the sequence must go to the terminal device.
 - **`PermissionRequest` is not used.** It also fires for tools that are auto-approved, so it cannot distinguish "waiting for a person" from "about to run". `Notification(permission_prompt)` is the reliable signal.
-- **`done` survives.** Per the OSC 7501 specification, `done` and `error` persist until they are replaced or cleared. A late `idle_prompt` only resets a pane that is still `working`, which recovers interrupted turns.
+- **`done` and `error` survive.** Per the OSC 7501 specification, both persist until they are replaced or cleared. A late `idle_prompt` only resets a pane that is still `working`, which recovers interrupted turns.
 - **Native resume (TUI).** Each CLI report includes `--agent-session-id <session> -- codebuddy --resume <session>`, so a Herdr TUI server restart reopens the same conversation. The Herdr app's `hc` 0.1.x has no public session-reporting API, so app-side resume needs upstream support.
 - **Monotonic `seq`.** Herdr drops reports whose sequence is not strictly increasing. A per-session lock and a counter seeded from the current time keep it monotonic across parallel hooks.
 
@@ -243,17 +249,17 @@ The template uses `ready: report`, so the task is sent only after this plugin re
 
 - Only Herdr consumes OSC 7501. iTerm2, Terminal.app and other terminals ignore it, which is expected.
 - `tmux` blocks the sequence. Run CodeBuddy directly in a Herdr pane.
-- `StopFailure` is reported as `blocked` with the message `turn failed`; the app has no separate `error` visual.
-- `done` records persist until the next report or `clear`, by design.
+- `StopFailure` is reported as `error` to the app and `blocked` to the TUI, with the message `turn failed`.
+- `done` and `error` records persist until the next report or `clear`, by design.
 - The TUI reports `done` as `idle`; Herdr infers "done" from the working to idle transition. The TUI path does not send `kind`; the app path does.
 - Hooks always exit 0. Delivery failures are written to the debug log only.
 
 ## Upstream parity
 
-These pieces still require changes in Herdr itself:
+Last checked 2026-11-23 against herdr-core 0.1.22, herdr-app 0.1.16 and herdr 0.9.5. These pieces still require changes in Herdr itself:
 
 - **App-side native resume.** The Herdr app's `hc` 0.1.x has no public session-reporting API, and `programs.json` has no resume field.
-- **Built-in Start an agent entry.** The app reads `defaults/programs.json`; CodeBuddy is not in that table yet. The local `programs.json` entry works today.
+- **Built-in Start an agent entry.** The app reads `defaults/programs.json`; CodeBuddy is still not in that table as of 0.1.16. The local `programs.json` entry works today.
 - **`herdr agent start --kind codebuddy`.** The core's kind list is fixed; a detection manifest plus a kind entry would be needed.
 
 The plugin covers the rest today: state, blocked detection, notifications, waits, the app menu via `programs.json`, TUI resume, and `hc run` templates.

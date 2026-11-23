@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-让 [CodeBuddy Code](https://www.codebuddy.ai/) 在 [Herdr](https://herdr.dev/) 中显示实时的 `working`、`blocked`、`done` 状态，并在任务完成或需要你确认时收到提醒。
+让 [CodeBuddy Code](https://www.codebuddy.ai/) 在 [Herdr](https://herdr.dev/) 中显示实时的 `working`、`blocked`、`done`、`error` 状态，并在任务完成或需要你确认时收到提醒。
 
 [English](README.md)
 
@@ -19,9 +19,15 @@ CodeBuddy Code 不会把自己的运行状态告诉 Herdr。这个插件把 Code
 
 OSC 通道对远程开发尤其重要：转义序列随 pty 字节流一起传输，所以 CodeBuddy 可以跑在远程 Linux 上，Herdr App 跑在 Mac 上，Mac 端不需要安装任何东西。
 
+## 项目目标
+
+- **与 Herdr 上游保持同步。** 每周检查 `herdr-core`、`herdr-app` 和 `herdr` 的发布，及时更新传输方式、状态映射和文档，避免依赖本地补丁。
+- **跟随 CodeBuddy CLI 的更新。** 每个新版本都重跑测试，并在 Hook 事件或语义变化时调整映射。
+- **尽可能对齐 Claude Code 的体验。** 覆盖 Claude Code 在 Herdr 中已有的能力：实时状态、授权与提问阻塞、通知、wait、传输允许时的 native resume，以及 "+" 菜单入口。必须上游改动的部分列在下文，不做假支持。
+
 ## 特性
 
-- 一轮进行中显示 `working`，等待授权或回答时显示 `blocked`，一轮结束显示 `done`，失败的一轮显示 `blocked`。
+- 一轮进行中显示 `working`，等待授权或回答时显示 `blocked`，一轮结束显示 `done`，失败的一轮显示 `error`；TUI 没有 error 状态，会显示为 `blocked`。
 - 支持 Herdr App 跨 SSH 使用，也支持 `herdr machine add` 管理的远程机器。
 - 在 Herdr TUI 中自动改用 socket API，并支持 native session resume。
 - 无守护进程、无运行时依赖、无网络请求。
@@ -30,9 +36,9 @@ OSC 通道对远程开发尤其重要：转义序列随 pty 字节流一起传�
 
 ## 环境要求
 
-- 支持下列 Hook 事件的 CodeBuddy Code，已在 2.183.0 验证。
+- 支持下列 Hook 事件的 CodeBuddy Code，已在 2.185.0 验证。
 - Hook 使用的 `PATH` 中有 Node.js 18 或更高版本。CodeBuddy 本身运行在 Node 上，`scripts/notify.sh` 也会检查常见的安装位置。
-- Herdr App 或 Herdr TUI。App 通道要求终端支持 OSC 7501。
+- Herdr App（已在 0.1.16 验证）或 Herdr TUI（已在 0.9.5 验证）。App 通道要求终端支持 OSC 7501；TUI native resume 需要 Herdr 0.9.2 或更高版本。
 
 ## 安装
 
@@ -179,12 +185,12 @@ hc run codebuddy "fix the failing test"
 | `Notification`（`permission_prompt`） | `blocked/permission` | 可靠的"正在等人"信号 |
 | `PostToolUse` / `PostToolUseFailure` | `working` | 仅当上一状态是 `blocked` |
 | `PermissionDenied` | `working` | 自动拒绝后继续执行 |
-| `Notification`（`idle_prompt`） | `idle` | 仅当上一状态是 `working`，不会覆盖 `done` |
+| `Notification`（`idle_prompt`） | `idle` | 仅当上一状态是 `working`，不会覆盖 `done` 或 `error` |
 | `Elicitation` | `blocked/question` | MCP 正在等待用户输入 |
 | `ElicitationResult` | `working` | 已收到输入 |
 | `SubagentStart` | `working` | 子代理运行中 |
 | `Stop` | `done` | 一轮完成 |
-| `StopFailure` | `blocked` | 失败的一轮需要你处理；App 没有 `error` 视觉 |
+| `StopFailure` | `error`（App）/ `blocked`（TUI） | 失败的一轮需要你处理；TUI 没有 error 状态 |
 | `SessionEnd` | `clear` | 包含 `/clear`；同时清除 TUI resume 命令 |
 
 ## 设计说明
@@ -192,7 +198,7 @@ hc run codebuddy "fix the failing test"
 - **使用根记录，不带 `id`。** Herdr 把 OSC 的根记录当作该 pane 的 agent；子 `id` 会创建一条单独记录，App 和 `hc get` 都不会显示它。
 - **写 `/dev/tty`，不写 stdout。** Hook 的 stdout 会被 CodeBuddy 捕获，序列必须直接送到终端设备。
 - **不使用 `PermissionRequest`。** 它对自动放行的工具也会触发，无法区分"正在等人"和"马上执行"。`Notification(permission_prompt)` 才是可靠信号。
-- **`done` 会保留。** 按 OSC 7501 规范，`done` 和 `error` 会保留到被替换或清除。迟到的 `idle_prompt` 只会重置仍处于 `working` 的 pane，用来恢复被中断的一轮。
+- **`done` 和 `error` 会保留。** 按 OSC 7501 规范，两者都会保留到被替换或清除。迟到的 `idle_prompt` 只会重置仍处于 `working` 的 pane，用来恢复被中断的一轮。
 - **Native resume（TUI）。** 每次 CLI 上报都会带 `--agent-session-id <session> -- codebuddy --resume <session>`，Herdr TUI 服务重启后会恢复同一个会话。Herdr App 的 `hc` 0.1.x 没有公开的 session 上报 API，App 端 resume 需要上游支持。
 - **`seq` 单调递增。** Herdr 会丢弃序号没有严格变大的上报；每会话锁加当前时间种子，保证并发 Hook 下仍然单调。
 
@@ -243,17 +249,17 @@ hc run codebuddy "fix the failing test"
 
 - 只有 Herdr 会消费 OSC 7501；iTerm2、Terminal.app 等会忽略，这是预期行为。
 - `tmux` 会拦截该序列，请在 Herdr pane 中直接运行 CodeBuddy。
-- `StopFailure` 会显示为 `blocked` 加消息 `turn failed`；App 没有单独的 `error` 视觉。
-- `done` 记录会保留到下一次上报或 `clear`，这是协议设计。
+- `StopFailure` 对 App 上报 `error`，对 TUI 上报 `blocked`，消息为 `turn failed`。
+- `done` 和 `error` 记录会保留到下一次上报或 `clear`，这是协议设计。
 - TUI 把 `done` 上报为 `idle`，由 Herdr 根据 working → idle 推断；TUI 路径不发送 `kind`，App 路径发送。
 - Hook 永远以 0 退出，发送失败只写调试日志。
 
 ## 上游才能补齐的部分
 
-以下几项需要 Herdr 自己改动：
+最近核对：2026-11-23，herdr-core 0.1.22、herdr-app 0.1.16、herdr 0.9.5。以下几项需要 Herdr 自己改动：
 
 - **App 端 native resume。** Herdr App 的 `hc` 0.1.x 没有公开的 session 上报 API，`programs.json` 也没有 resume 字段。
-- **内置 Start an agent 条目。** App 读取 `defaults/programs.json`，CodeBuddy 还不在表里；本地 `programs.json` 现在就能用。
+- **内置 Start an agent 条目。** App 读取 `defaults/programs.json`，截至 0.1.16 CodeBuddy 还不在表里；本地 `programs.json` 现在就能用。
 - **`herdr agent start --kind codebuddy`。** core 的 kind 列表是固定的；需要 detection manifest 加 kind 条目。
 
 其余部分插件已经覆盖：状态、blocked 检测、通知、wait、通过 `programs.json` 的 App 菜单、TUI resume、`hc run` 模板。

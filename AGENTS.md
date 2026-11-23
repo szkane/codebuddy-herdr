@@ -35,7 +35,7 @@ Per-session state lives in `$XDG_RUNTIME_DIR/herdr-notify` or `$TMPDIR/herdr-not
   - `Notification(permission_prompt)` for approval dialogs
   - `AskUserQuestion` / `ExitPlanMode` via `PreToolUse`
   - `Elicitation` for MCP input
-- `StopFailure` maps to `blocked`, not OSC `error`. The app only renders working/blocked/done/idle.
+- `StopFailure` maps to OSC `error` for the app and `blocked` for the TUI. The app alerts on `error` like `blocked`; `report-agent` has no error word.
 - `done`/`error` records survive; a late `idle_prompt` may reset only a previous `working`.
 - `seq` must strictly increase per session. Use a per-session lock and `Math.max(Date.now(), previous+1)`; do not rely on a bare timestamp.
 - TUI resume only on `report-agent`: `--agent-session-id <id> -- codebuddy --resume <id>`. Omit for unsafe ids and for `release-agent`.
@@ -93,7 +93,7 @@ Manual approval regression (requires Herdr core, a model call, and an interactiv
 
 ## Environment and compatibility
 
-- Verified with CodeBuddy 2.183.0 and herdr-core 0.1.20.
+- Verified with CodeBuddy 2.185.0, herdr-core 0.1.22, herdr-app 0.1.16 and herdr 0.9.5. TUI native resume needs herdr 0.9.2 or newer.
 - Node.js 18+ is required where hooks run.
 - `hc` is the app core binary; it has no `pane report-agent` in 0.1.x. Use OSC for the app.
 - `herdr` is the TUI binary; use `pane report-agent`.
@@ -107,6 +107,7 @@ Manual approval regression (requires Herdr core, a model call, and an interactiv
 
 ## Working agreements
 
+- Review `herdr-core`, `herdr-app` and `herdr` releases every week, and re-run the suite after a CodeBuddy CLI update.
 - Keep changes small and explicit; no new abstractions for one-off cases.
 - Preserve the no-dependency, no-build design of `index.js`.
 - Comments explain why, not what.
