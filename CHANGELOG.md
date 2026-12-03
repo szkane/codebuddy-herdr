@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented here.
 
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- App-side native resume through OSC 7577: on `SessionStart`, when herdr-core 0.1.23+ provides `OSC7577_TOKEN`, report the signed resume command so a kept terminal comes back as CodeBuddy after a core stop or reboot.
+- Windows OSC reporting through `CONOUT$`, because Windows has no `/dev/tty`. This is implemented but has not been verified on a real Windows host.
+- `HERDR_NOTIFY_AGENT_PID` as an advanced/test override for the OSC 7577 PID.
+
+### Changed
+
+- Verified with CodeBuddy 2.188.1, herdr-core 0.1.23, herdr-app 0.1.18 and herdr 0.9.5.
+- Documented the Git for Windows requirement for CodeBuddy command hooks, and the POSIX-only limit for app-side resume.
+- The app no longer needs a session-reporting API for resume; the remaining upstream gaps are the built-in + menu entry and the TUI integration target.
+
+### Fixed
+
+- Windows reports now target `CONOUT$` instead of the non-existent `/dev/tty`; confirmation on a real Windows host is still pending.
+- `notify.sh` converts drive-letter paths with `cygpath` so Git Bash on Windows finds `index.js`.
+
 ## [0.2.2] - 2026-11-23
 
 ### Changed
