@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { spawnSync, spawn } = require('node:child_process');
 
 const SCRIPT = path.resolve(__dirname, '..', 'herdr-notify', 'index.js');
@@ -22,7 +23,9 @@ function envFor(box, extra) {
     HERDR_NOTIFY_DEBUG: box.log,
     HERDR_ENV: '',
     HERDR_BIN_PATH: '',
-    HERDR_PANE_ID: ''
+    HERDR_PANE_ID: '',
+    OSC7577_TOKEN: '',
+    HERDR_NOTIFY_AGENT_PID: ''
   }, extra || {});
 }
 
@@ -48,6 +51,12 @@ function report(ttyPath) {
   if (fields.title) fields.title = Buffer.from(fields.title, 'base64').toString('utf8');
   if (fields.msg) fields.msg = Buffer.from(fields.msg, 'base64').toString('utf8');
   return fields;
+}
+
+function oscBody(ttyPath, code) {
+  const raw = fs.readFileSync(ttyPath, 'utf8');
+  const match = raw.match(new RegExp('\u001b\\]' + code + ';([^\u001b]*)\u001b\\\\'));
+  return match ? match[1] : null;
 }
 
 function logLines(box) {
@@ -173,6 +182,92 @@ test('keeps a failed turn until it is replaced', () => {
   const lines = logLines(box);
   assert.equal(lines[0].record.state, 'error');
   assert.equal(lines[1].skipped, true, 'idle_prompt must not overwrite error');
+});
+
+test('reports an app resume command with OSC 7577', { skip: process.platform === 'win32' }, () => {
+  const box = sandbox();
+  const token = 'test-token';
+  run(
+    { hook_event_name: 'SessionStart', session_id: 'resume-me', source: 'startup' },
+    box,
+    { OSC7577_TOKEN: token, HERDR_NOTIFY_AGENT_PID: '4242' }
+  );
+
+  assert.ok(oscBody(box.tty, 7501), 'the state report still goes out');
+  const body = oscBody(box.tty, 7577);
+  assert.ok(body, 'expected an OSC 7577 report');
+
+  const at = body.lastIndexOf(':mac=');
+  assert.ok(at > 0, 'mac is the last field');
+  const signed = body.slice(0, at);
+  assert.equal(
+    body.slice(at + 5),
+    crypto.createHash('sha256').update(signed + ':' + token).digest('hex')
+  );
+
+  const fields = {};
+  for (const part of signed.split(':')) {
+    const eq = part.indexOf('=');
+    fields[part.slice(0, eq)] = part.slice(eq + 1);
+  }
+  assert.equal(fields.pid, '4242');
+  assert.deepEqual(
+    fields.argv.split(',').map(function (v) { return Buffer.from(v, 'base64').toString('utf8'); }),
+    ['codebuddy', '--resume', 'resume-me']
+  );
+  assert.ok(path.isAbsolute(Buffer.from(fields.cwd, 'base64').toString('utf8')));
+  assert.ok(Math.abs(Number(fields.time) - Math.floor(Date.now() / 1000)) <= 60);
+});
+
+test('sends the resume command only on SessionStart', { skip: process.platform === 'win32' }, () => {
+  const box = sandbox();
+  run(
+    { hook_event_name: 'UserPromptSubmit', session_id: 'resume-later', prompt: 'hi' },
+    box,
+    { OSC7577_TOKEN: 'test-token', HERDR_NOTIFY_AGENT_PID: '4242' }
+  );
+  assert.equal(oscBody(box.tty, 7577), null);
+});
+
+test('omits the resume command without a token or a safe session id', { skip: process.platform === 'win32' }, () => {
+  const withoutToken = sandbox();
+  run(
+    { hook_event_name: 'SessionStart', session_id: 'resume-me', source: 'startup' },
+    withoutToken,
+    { HERDR_NOTIFY_AGENT_PID: '4242' }
+  );
+  assert.equal(oscBody(withoutToken.tty, 7577), null);
+
+  const unsafeId = sandbox();
+  run(
+    { hook_event_name: 'SessionStart', session_id: 'bad id with spaces', source: 'startup' },
+    unsafeId,
+    { OSC7577_TOKEN: 'test-token', HERDR_NOTIFY_AGENT_PID: '4242' }
+  );
+  assert.equal(oscBody(unsafeId.tty, 7577), null);
+});
+
+test('writes OSC to CONOUT$ on Windows', { skip: process.platform !== 'win32' }, () => {
+  const box = sandbox();
+  run({ hook_event_name: 'Stop', session_id: 'win-console' }, box, { HERDR_NOTIFY_TTY: 'CONOUT$' });
+
+  const lines = logLines(box);
+  assert.equal(lines[lines.length - 1].mode, 'osc');
+  assert.equal(lines[lines.length - 1].delivered, true);
+});
+
+test('does not write OSC 7577 when the TUI transport succeeds', { skip: process.platform === 'win32' }, () => {
+  const box = sandbox();
+  const mock = mockHerdr(box);
+  run(
+    { hook_event_name: 'SessionStart', session_id: 'resume-tui', source: 'startup' },
+    box,
+    Object.assign({ OSC7577_TOKEN: 'test-token', HERDR_NOTIFY_AGENT_PID: '4242' }, mock.env)
+  );
+
+  const call = fs.readFileSync(mock.log, 'utf8').trim();
+  assert.match(call, /--agent-session-id resume-tui -- codebuddy --resume resume-tui/);
+  assert.equal(fs.existsSync(box.tty), false);
 });
 
 test('ignores a late startup SessionStart', () => {

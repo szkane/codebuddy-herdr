@@ -373,7 +373,106 @@ function oscPayload(record) {
   return '\u001b]7501;' + parts.join(':') + '\u001b\\';
 }
 
+/*
+ * OSC 7577 lets a program hand Herdr a resume command. Herdr 0.1.23 uses it
+ * when a kept terminal is lost, so the pane comes back as CodeBuddy instead of
+ * a bare shell. The report is authenticated with a per-terminal token, and the
+ * PID must name the long-lived agent process, not the short-lived hook.
+ */
+function processParent(pid) {
+  if (process.platform === 'darwin') {
+    try {
+      const out = spawnSync('/bin/ps', ['-o', 'ppid=', '-p', String(pid)], {
+        encoding: 'utf8', timeout: 150
+      });
+      if (out.status !== 0 || !out.stdout) return 0;
+      return Number(out.stdout.trim()) || 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+  try {
+    const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');
+    const close = stat.lastIndexOf(')');
+    if (close === -1) return 0;
+    const fields = stat.slice(close + 2).split(' ');
+    return Number(fields[1]) || 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+function processCommand(pid) {
+  if (process.platform === 'linux') {
+    try {
+      return fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\u0000').filter(Boolean).join(' ');
+    } catch (_) {
+      return '';
+    }
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const out = spawnSync('/bin/ps', ['-o', 'ppid=,command=', '-p', String(pid)], {
+        encoding: 'utf8', timeout: 150
+      });
+      if (out.status !== 0 || !out.stdout) return '';
+      return out.stdout.trim().replace(/^\d+\s+/, '');
+    } catch (_) {
+      return '';
+    }
+  }
+  return '';
+}
+
+function looksLikeAgent(command) {
+  // Match the executable, not a folder such as codebuddy-herdr.
+  return /(^|[\s/\\])codebuddy(\.js|\.exe|\.cmd)?(\s|$)/i.test(command);
+}
+
+function agentPid() {
+  // Tests and unusual wrappers can name the process explicitly. A PID is not
+  // a secret, and the resume command itself is fixed below.
+  const override = process.env.HERDR_NOTIFY_AGENT_PID || '';
+  if (/^[1-9][0-9]{0,9}$/.test(override)) return Number(override);
+
+  let pid = process.ppid;
+  for (let depth = 0; depth < 6 && pid > 1; depth += 1) {
+    if (looksLikeAgent(processCommand(pid))) return pid;
+    pid = processParent(pid);
+  }
+  return 0;
+}
+
+function resumePayload(input, sessionId) {
+  // Herdr's Windows resume path differs (PowerShell, absolute argv[0]); keep
+  // this transport to POSIX until it can be tested there.
+  if (process.platform === 'win32') return null;
+  const token = process.env.OSC7577_TOKEN || '';
+  if (!token || !SESSION_ID_RE.test(sessionId)) return null;
+  const pid = agentPid();
+  if (!pid) return null;
+  const cwd = typeof input.cwd === 'string' && path.isAbsolute(input.cwd) ? input.cwd : process.cwd();
+  const argv = [RESUME_COMMAND, '--resume', sessionId].map(base64).join(',');
+  const body = 'pid=' + pid + ':time=' + Math.floor(Date.now() / 1000) +
+    ':argv=' + argv + ':cwd=' + base64(cwd);
+  const mac = crypto.createHash('sha256').update(body + ':' + token).digest('hex');
+  return '\u001b]7577;' + body + ':mac=' + mac + '\u001b\\';
+}
+
+function windowsConsole(device) {
+  if (process.platform !== 'win32') return false;
+  const name = String(device).toUpperCase();
+  return name === 'CONOUT$' || name === '\\\\.\\CONOUT$';
+}
+
+function defaultTty() {
+  // Windows has no /dev/tty. CONOUT$ is the console, which Herdr's bundled
+  // ConPTY renders into the pane's pty stream.
+  return process.platform === 'win32' ? 'CONOUT$' : '/dev/tty';
+}
+
 function ttyAllowed(device) {
+  if (windowsConsole(device)) return true;
   const resolved = path.resolve(device);
   const tmpRoot = path.resolve(os.tmpdir()) + path.sep;
   try {
@@ -390,14 +489,23 @@ function ttyAllowed(device) {
 }
 
 function writeToTerminal(payload) {
-  const device = process.env.HERDR_NOTIFY_TTY || '/dev/tty';
+  const device = process.env.HERDR_NOTIFY_TTY || defaultTty();
   if (!ttyAllowed(device)) {
     return { ok: false, error: 'refusing unsafe tty path: ' + device };
   }
   let fd = -1;
   try {
-    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | O_NOFOLLOW | O_NONBLOCK;
-    fd = fs.openSync(device, flags, 0o600);
+    if (windowsConsole(device)) {
+      // Devices cannot be created or opened with O_NOFOLLOW on Windows.
+      try {
+        fd = fs.openSync(device, fs.constants.O_WRONLY);
+      } catch (_) {
+        fd = fs.openSync('\\\\.\\CONOUT$', fs.constants.O_WRONLY);
+      }
+    } else {
+      const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | O_NOFOLLOW | O_NONBLOCK;
+      fd = fs.openSync(device, flags, 0o600);
+    }
     fs.writeSync(fd, payload);
     fs.closeSync(fd);
     return { ok: true };
@@ -499,6 +607,9 @@ if (!record) {
 }
 
 const payload = oscPayload(record);
+// The resume command is session state, not a turn state: send it once when a
+// session starts, so a kept pane can come back as CodeBuddy after a core stop.
+const resume = event === 'SessionStart' && record ? resumePayload(input, sessionId) : null;
 
 if (DRY_RUN) {
   process.stdout.write(
@@ -510,6 +621,7 @@ if (DRY_RUN) {
         record: record,
         seq: seq,
         osc: payload,
+        resume: resume,
         cli: canUseCli()
       },
       null,
@@ -534,7 +646,7 @@ if (canUseCli()) {
 }
 
 if (!delivered) {
-  const tty = writeToTerminal(payload);
+  const tty = writeToTerminal(payload + (resume || ''));
   delivered = tty.ok;
   mode = tty.ok ? 'osc' : 'none';
   if (!tty.ok) detail = detail ? detail + '; ' + tty.error : tty.error;
@@ -547,6 +659,7 @@ debug({
   seq: seq,
   mode: mode,
   delivered: delivered,
+  resume: !!resume,
   truncated: !!input.__truncated,
   detail: detail
 });
