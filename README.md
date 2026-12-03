@@ -30,15 +30,19 @@ The OSC path matters for remote work: terminal escape sequences travel with the 
 - Reports `working` while a turn runs, `blocked` while CodeBuddy waits for permission or an answer, and `error` when a turn fails; the TUI has no error word and shows that as `blocked`.
 - Works with the Herdr app over SSH, and with remote machines managed by `herdr machine add`.
 - Uses the Herdr TUI socket API when running inside the TUI, including native session resume.
+- Restores the same CodeBuddy session in the Herdr app after a kept pane is lost (OSC 7577, herdr-core 0.1.23+).
+- Windows support is implemented through Git Bash and the Herdr console (`CONOUT$`), but has **not yet been verified on a real Windows host**.
 - No daemon, no runtime dependencies, no network calls.
 - Hooks always exit 0. A reporting failure can never block an agent turn.
 - Keeps prompts, shell commands, URLs and MCP text out of the status message.
 
 ## Requirements
 
-- CodeBuddy Code with the hook events listed below. Tested with 2.185.0.
+- CodeBuddy Code with the hook events listed below. Tested with 2.188.1.
 - Node.js 18 or newer on the `PATH` used by hooks. CodeBuddy itself runs on Node; `scripts/notify.sh` also checks common install locations.
-- Herdr app (verified with 0.1.16) or Herdr TUI (verified with 0.9.5). The app path requires OSC 7501; TUI native resume needs Herdr 0.9.2 or newer.
+- Herdr app 0.1.16 or newer, or Herdr TUI 0.9.2 or newer (checked with 0.9.5). The app path requires OSC 7501; TUI native resume needs 0.9.2+.
+- App-side resume needs herdr-core 0.1.23+ and a kept terminal (`hc keep` or `hc run --keep`).
+- On Windows, CodeBuddy runs command hooks through Git Bash; install Git for Windows (or set `CODEBUDDY_CODE_GIT_BASH_PATH`). Windows support is new in 0.3.0 and is still awaiting a real Windows verification.
 
 ## Install
 
@@ -179,7 +183,7 @@ The template uses `ready: report`, so the task is sent only after this plugin re
 
 | CodeBuddy event | Herdr state | Notes |
 | --- | --- | --- |
-| `SessionStart` (startup / resume) | `idle` | A late startup event does not cancel a running turn |
+| `SessionStart` (startup / resume) | `idle` | Also sends the app resume command (OSC 7577) when available; a late startup event does not cancel a running turn |
 | `UserPromptSubmit` | `working` | Prompt text is never copied |
 | `PreToolUse` | `working` | `AskUserQuestion` becomes `blocked/question`; `ExitPlanMode` becomes `blocked/permission` |
 | `Notification` (`permission_prompt`) | `blocked/permission` | The reliable "waiting for a person" signal |
@@ -199,7 +203,8 @@ The template uses `ready: report`, so the task is sent only after this plugin re
 - **Write to `/dev/tty`, not stdout.** CodeBuddy captures hook stdout, so the sequence must go to the terminal device.
 - **`PermissionRequest` is not used.** It also fires for tools that are auto-approved, so it cannot distinguish "waiting for a person" from "about to run". `Notification(permission_prompt)` is the reliable signal.
 - **`done` and `error` survive.** Per the OSC 7501 specification, both persist until they are replaced or cleared. A late `idle_prompt` only resets a pane that is still `working`, which recovers interrupted turns.
-- **Native resume (TUI).** Each CLI report includes `--agent-session-id <session> -- codebuddy --resume <session>`, so a Herdr TUI server restart reopens the same conversation. The Herdr app's `hc` 0.1.x has no public session-reporting API, so app-side resume needs upstream support.
+- **Native resume (TUI).** Each CLI report includes `--agent-session-id <session> -- codebuddy --resume <session>`, so a Herdr TUI server restart reopens the same conversation.
+- **Native resume (app).** On `SessionStart`, when `herdr-core` provides `OSC7577_TOKEN`, the plugin sends an OSC 7577 report with `pid`, `time`, `argv`, `cwd` and an HMAC-SHA256 `mac`. Herdr 0.1.23+ uses it to bring a kept terminal back as CodeBuddy after a core stop or reboot. The PID must be CodeBuddy's long-lived process: the hook wrapper exits, so the plugin walks the hook's ancestors instead of reporting `process.ppid`.
 - **Monotonic `seq`.** Herdr drops reports whose sequence is not strictly increasing. A per-session lock and a counter seeded from the current time keep it monotonic across parallel hooks.
 
 ## Configuration
@@ -208,7 +213,8 @@ The template uses `ready: report`, so the task is sent only after this plugin re
 | --- | --- | --- |
 | `HERDR_NOTIFY_DEBUG` | unset | Append JSON debug lines to this file |
 | `HERDR_NOTIFY_NODE` | auto-detected | Node binary used by `scripts/notify.sh` |
-| `HERDR_NOTIFY_TTY` | `/dev/tty` | Test/debug only; a character device or a file under the system temp directory |
+| `HERDR_NOTIFY_TTY` | `/dev/tty` (POSIX) / `CONOUT$` (Windows) | Test/debug only; a character device, `CONOUT$`, or a file under the system temp directory |
+| `HERDR_NOTIFY_AGENT_PID` | auto-detected | Advanced/test override for the CodeBuddy PID used by OSC 7577; it must be a live process |
 | `HERDR_ENV` | set by Herdr | `1` inside a Herdr pane |
 | `HERDR_BIN_PATH` | set by Herdr | Herdr binary that owns the pane |
 | `HERDR_PANE_ID` | set by Herdr | Pane address used by `report-agent` |
@@ -217,9 +223,10 @@ The template uses `ready: report`, so the task is sent only after this plugin re
 
 - Status messages never include prompt text, MCP text, shell commands, URLs or secrets. Only tool names and file paths are copied.
 - State lives in a user-owned directory (`$XDG_RUNTIME_DIR/herdr-notify` or `$TMPDIR/herdr-notify-<uid>`) with mode 0700; state files are 0600, written atomically, and protected by a per-session lock.
-- OSC output is limited to a character device (normally `/dev/tty`) or a file under the system temp directory. Symlinks and FIFOs are refused, and the device is opened with `O_NOFOLLOW`.
+- OSC output is limited to a character device (normally `/dev/tty` or Windows `CONOUT$`) or a file under the system temp directory. Symlinks and FIFOs are refused, and POSIX devices are opened with `O_NOFOLLOW`.
+- OSC 7577 never logs the terminal token or the HMAC; the resume command is fixed to `codebuddy --resume <id>`.
 - Hook stdin is capped at 1 MiB. Oversized input falls back to extracting only the event, session and tool name.
-- The plugin never invokes a shell. The only child process is the Herdr binary from `HERDR_BIN_PATH`, which must be named `herdr` and be executable.
+- The plugin never invokes a shell. Its only child processes are the Herdr binary from `HERDR_BIN_PATH` (must be named `herdr`) and, on macOS, `/bin/ps` while walking the hook's ancestors for OSC 7577.
 - Hooks exit 0 on every path, including unexpected exceptions.
 
 ## Troubleshooting
@@ -230,6 +237,16 @@ The template uses `ready: report`, so the task is sent only after this plugin re
 - Confirm the hook has a controlling terminal: `readlink -f /dev/tty` should resolve.
 - Enable the debug log and inspect it: `HERDR_NOTIFY_DEBUG=/tmp/herdr-notify.log codebuddy`.
 - In a `herdr-core` pane, check the state directly: `hc get <pane> | jq .status`.
+
+**Windows: CodeBuddy does not appear in the app**
+
+- Windows support is new in 0.3.0 and has **not yet been verified on a real Windows host**. The steps below are the intended setup, not a tested recipe.
+- CodeBuddy runs command hooks through Git Bash on Windows. Install Git for Windows, or set `CODEBUDDY_CODE_GIT_BASH_PATH` to its `bash.exe`.
+- Use herdr-core 0.1.23+; Windows' system ConPTY drops OSC 7501, while the ConPTY Herdr bundles forwards it.
+- The app path writes OSC to `CONOUT$`; run CodeBuddy in a Herdr pane, not as a detached or headless process.
+- Enable `HERDR_NOTIFY_DEBUG` (use a Windows path, not `/tmp/...`) and check that the report says `mode: osc` and `delivered: true`.
+- If the log says `mode: none` or `refusing unsafe tty path`, the hook has no usable console; use the Herdr TUI (`HERDR_ENV=1`) or run CodeBuddy in a Herdr pane.
+- App-side resume is POSIX-only for now; on Windows use the Herdr TUI if you need native resume.
 
 **Status stays on `working`**
 
@@ -251,18 +268,20 @@ The template uses `ready: report`, so the task is sent only after this plugin re
 - `tmux` blocks the sequence. Run CodeBuddy directly in a Herdr pane.
 - `StopFailure` is reported as `error` to the app and `blocked` to the TUI, with the message `turn failed`.
 - `done` and `error` records persist until the next report or `clear`, by design.
+- App-side resume requires herdr-core 0.1.23+ and a kept terminal. It is POSIX-only for now; Windows app resume is not enabled.
+- App resume is armed only in a CodeBuddy session started after the core upgrade: herdr-core injects `OSC7577_TOKEN` into new terminals, so an existing session has no token until it is restarted.
+- The resume command carries only `--resume <session>`; model and permission-mode flags are not preserved.
 - The TUI reports `done` as `idle`; Herdr infers "done" from the working to idle transition. The TUI path does not send `kind`; the app path does.
 - Hooks always exit 0. Delivery failures are written to the debug log only.
 
 ## Upstream parity
 
-Last checked 2026-11-23 against herdr-core 0.1.22, herdr-app 0.1.16 and herdr 0.9.5. These pieces still require changes in Herdr itself:
+Last checked 2026-12-03 against herdr-core 0.1.23, herdr-app 0.1.18 and herdr 0.9.5. These pieces still require changes in Herdr itself:
 
-- **App-side native resume.** The Herdr app's `hc` 0.1.x has no public session-reporting API, and `programs.json` has no resume field.
-- **Built-in Start an agent entry.** The app reads `defaults/programs.json`; CodeBuddy is still not in that table as of 0.1.16. The local `programs.json` entry works today.
+- **Built-in Start an agent entry.** The app reads `defaults/programs.json`; CodeBuddy is still not in that table as of 0.1.18. The local `programs.json` entry works today.
 - **`herdr agent start --kind codebuddy`.** The core's kind list is fixed; a detection manifest plus a kind entry would be needed.
 
-The plugin covers the rest today: state, blocked detection, notifications, waits, the app menu via `programs.json`, TUI resume, and `hc run` templates.
+App-side resume is now covered by OSC 7577 with herdr-core 0.1.23+. The plugin also covers state, blocked detection, notifications, waits, the app menu via `programs.json`, TUI resume, and `hc run` templates.
 
 ## Development
 
